@@ -1,0 +1,22 @@
+services:
+  studybot:
+    build: .
+    env_file: .env
+    environment:
+      DATABASE_URL: sqlite:////app/data/studybot.sqlite3
+    volumes:
+      - studybot-data:/app/data
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  studybot-data:

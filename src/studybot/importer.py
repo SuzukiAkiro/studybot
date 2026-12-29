@@ -1,12 +1,32 @@
 import logging
 import threading
 from collections import Counter
+from dataclasses import dataclass
 
 from .icloud import CalendarError, Conflict, ICloud, Plan
 from .models import Lesson
 from .store import Store
 
 log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ImportDetail:
+    lesson: Lesson
+    reason: str
+
+
+@dataclass(frozen=True)
+class ImportReport:
+    added: int = 0
+    updated: int = 0
+    skipped: int = 0
+    conflicts: int = 0
+    rejected: int = 0
+    errors: int = 0
+    pending: int = 0
+    cancelled: bool = False
+    details: tuple[ImportDetail, ...] = ()
 
 
 class Importer:
@@ -23,7 +43,7 @@ class Importer:
         with self.write_lock:
             state, mode = self.store.claim(token, owner, chat, self.scope, action)
             if state == "cancelled":
-                return "Импорт отменён. Календарь не изменён.", None
+                return ImportReport(cancelled=True), None
             if state == "running":
                 try:
                     self.process(token, mode)
@@ -31,25 +51,21 @@ class Importer:
                     self.store.finish(token)
             batch, rows = self.store.report(token)
         counts = Counter(row["outcome"] for row in rows)
-        skipped = counts["skipped"] + counts["conflict"] + batch["rejected"]
-        result = [
-            f"Добавлено: {counts['added']} · Обновлено: {counts['updated']} · Пропущено: {skipped} · Ошибки: {counts['error'] + counts[None]}",
-        ]
-        if batch["rejected"]:
-            result.append(f"Не включено по предпросмотру: {batch['rejected']}.")
-        if counts["conflict"]:
-            result.append(f"Конфликтов среди пропущенных: {counts['conflict']}.")
-        if counts[None]:
-            result.append(
-                f"Осталось обработать: {counts[None]}. Если срок кнопок истёк, пришлите файл повторно."
-            )
-        for row in rows:
-            if row["detail"]:
-                x = Lesson.load(row["lesson"])
-                result.append(
-                    f"{x.day:%d.%m.%Y} {x.start:%H:%M} {x.subject} ({x.source}): {row['detail']}"
-                )
-        return "\n".join(result), mode if batch["state"] == "partial" else None
+        result = ImportReport(
+            added=counts["added"],
+            updated=counts["updated"],
+            skipped=counts["skipped"] + counts["conflict"] + batch["rejected"],
+            conflicts=counts["conflict"],
+            rejected=batch["rejected"],
+            errors=counts["error"],
+            pending=counts[None],
+            details=tuple(
+                ImportDetail(Lesson.load(row["lesson"]), row["detail"])
+                for row in rows
+                if row["detail"]
+            ),
+        )
+        return result, mode if batch["state"] == "partial" else None
 
     def process(self, token, mode):
         for row in self.store.pending(token):

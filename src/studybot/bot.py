@@ -10,7 +10,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Update
 from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError
 from telegram.ext import (
     Application,
@@ -23,11 +23,12 @@ from telegram.ext import (
 from .icloud import CalendarError, ICloud
 from .importer import Importer
 from .parsers import MAX_FILE, ParseError, check_file, parse
+from .presentation import MessageReport, preview, result, safe
 from .settings import ConfigError, Settings
 from .store import TTL, StateError, Store
 
 log = logging.getLogger(__name__)
-ACTIONS = {"add": "Добавить новые", "update": "Обновить совпадающие", "cancel": "Отмена"}
+ACTIONS = {"add": "➕ Добавить новые", "update": "🔄 Обновить совпадающие", "cancel": "✖️ Отмена"}
 
 
 def buttons(token, retry=None):
@@ -35,7 +36,7 @@ def buttons(token, retry=None):
         [
             [
                 InlineKeyboardButton(
-                    f"Повторить: {ACTIONS[action]}" if retry else ACTIONS[action],
+                    "↻ Повторить импорт" if retry else ACTIONS[action],
                     callback_data=f"schedule:{token}:{action}",
                 )
             ]
@@ -44,35 +45,20 @@ def buttons(token, retry=None):
     )
 
 
-async def send_report(message, text, filename):
-    if len(text.encode("utf-16-le")) <= 7500:
-        await message.reply_text(text)
-    else:
+async def send_report(
+    message, report: MessageReport, filename, reply_markup=None, *, replace=False
+):
+    send = message.edit_text if replace else message.reply_text
+    await send(
+        report.html,
+        parse_mode="HTML",
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
+        reply_markup=reply_markup,
+    )
+    if report.attachment is not None:
         await message.reply_document(
-            io.BytesIO(text.encode("utf-8")),
-            filename=filename,
-            caption="Полный список в текстовом файле.",
+            io.BytesIO(report.attachment.encode("utf-8")), filename=filename
         )
-
-
-def preview(schedule, zone) -> str:
-    lines = [
-        f"Группа 82553 · Часовой пояс: {zone.key} · Занятий для импорта: {len(schedule.lessons)}"
-    ]
-    if schedule.academic_year is not None:
-        year = schedule.academic_year
-        lines.append(f"Учебный год сетки: {year}/{year + 1}")
-    for x in schedule.lessons:
-        seconds = bool(x.start.second or x.end.second)
-        fmt = "%H:%M:%S" if seconds else "%H:%M"
-        lines.append(
-            f"{x.day:%d.%m.%Y} {x.start:{fmt}}–{x.end:{fmt}} · {x.subject} · {x.teacher or '—'} · ауд. {x.room or '—'}"
-        )
-    if schedule.issues:
-        lines.append("\nНе будут импортированы:")
-        for issue in schedule.issues:
-            lines.append(f"{issue.source}: {issue.reason}\n{issue.raw}")
-    return "\n".join(lines).replace("\x00", "�")
 
 
 async def download(context, document):
@@ -140,15 +126,20 @@ class Bot:
             return
         if not self.authorized(update):
             await update.effective_message.reply_text(
-                f"Импорт недоступен. Ваш Telegram ID: {update.effective_user.id}. "
-                "Администратор может добавить его в TELEGRAM_ALLOWED_USER_IDS."
+                "🔒 <b>Импорт пока недоступен</b>\n\n"
+                f"Ваш Telegram ID: <code>{update.effective_user.id}</code>\n"
+                "Администратор может добавить его в <code>TELEGRAM_ALLOWED_USER_IDS</code>.",
+                parse_mode="HTML",
             )
             return
         await update.effective_message.reply_text(
-            "Пришлите расписание группы 82553 как файл .xlsx, .xls или .csv (до 5 МиБ). "
-            "Для сетки .xls с датами без года автоматически берётся текущий учебный год по Москве. "
-            "Для архива укажите год в подписи, например 2020/2021. "
-            "Я покажу предпросмотр; календарь «Учёба» изменится только после подтверждения."
+            "📚 <b>Расписание группы 82553</b>\n\n"
+            "1. Прикрепите <b>.xlsx, .xls или .csv</b> (до 5 МиБ).\n"
+            "2. Проверьте даты и время в предпросмотре.\n"
+            "3. Выберите, что перенести в календарь <b>«Учёба»</b>.\n\n"
+            "<i>Для сетки .xls берётся текущий учебный год по Москве. "
+            "Для архива укажите год в подписи, например 2020/2021.</i>",
+            parse_mode="HTML",
         )
 
     async def upload(self, update, context):
@@ -158,7 +149,9 @@ class Bot:
         doc = msg.document
         if not doc:
             await msg.reply_text(
-                "Распознавание изображений пока не поддерживается. Пришлите таблицу .xlsx, .xls или .csv."
+                "⚠️ <b>Изображения пока не поддерживаются</b>\n"
+                "Пришлите расписание как файл .xlsx, .xls или .csv.",
+                parse_mode="HTML",
             )
             return
         ext = Path(doc.file_name or "").suffix.lower()
@@ -169,11 +162,12 @@ class Bot:
                 parse, data, ext, self.settings.zone, msg.caption or ""
             )
         except ParseError as exc:
-            await msg.reply_text(str(exc))
+            await msg.reply_text(
+                f"⚠️ <b>Не удалось прочитать файл</b>\n\n{safe(str(exc))}", parse_mode="HTML"
+            )
             return
         await send_report(msg, preview(schedule, self.settings.zone), "предпросмотр.txt")
         if not schedule.lessons:
-            await msg.reply_text("Нет занятий для импорта; календарь не изменён.")
             return
         token = await asyncio.to_thread(
             self.importer.store.stage,
@@ -183,9 +177,12 @@ class Bot:
             schedule,
         )
         await msg.reply_text(
-            f"Подтвердите импорт в календарь «Учёба» (кнопки действуют {TTL // 60} мин).\n"
-            "Обновление может изменить совпавшие одиночные события, созданные вручную, "
-            "и добавить новые. Отсутствующие в файле события не удаляются.",
+            "📥 <b>Что перенести в календарь «Учёба»?</b>\n\n"
+            "➕ <b>Добавить новые</b> — не менять существующие.\n"
+            "🔄 <b>Обновить совпадающие</b> — добавить новые и обновить совпавшие, "
+            "в том числе созданные вручную.\n\n"
+            f"<i>Кнопки действуют {TTL // 60} мин. События не удаляются.</i>",
+            parse_mode="HTML",
             reply_markup=buttons(token),
         )
 
@@ -205,21 +202,27 @@ class Bot:
             return
         await query.answer()
         token, action = match.groups()
+        progress = None
         try:
             async with self.confirm_lock:
                 if action != "cancel":
-                    await query.message.reply_text("Проверяю календарь. Результат появится здесь.")
-                text, retry = await asyncio.to_thread(
+                    progress = await query.message.reply_text("⏳ Проверяю календарь…")
+                report, retry = await asyncio.to_thread(
                     self.importer.confirm, token, query.from_user.id, query.message.chat_id, action
                 )
         except StateError as exc:
-            await query.message.reply_text(str(exc))
+            send = progress.edit_text if progress else query.message.reply_text
+            await send(f"⚠️ <b>Импорт недоступен</b>\n\n{safe(str(exc))}", parse_mode="HTML")
             return
-        await send_report(query.message, text, "результат.txt")
+        await send_report(
+            progress or query.message,
+            result(report),
+            "результат.txt",
+            buttons(token, retry) if retry else None,
+            replace=progress is not None,
+        )
         try:
-            await query.edit_message_reply_markup(
-                reply_markup=buttons(token, retry) if retry else None
-            )
+            await query.edit_message_reply_markup(reply_markup=None)
         except TelegramError:
             log.info("Не удалось изменить клавиатуру подтверждения")
 

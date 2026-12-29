@@ -150,9 +150,9 @@ def test_confirm_duplicate_upload_and_callback(app):
     with pytest.raises(StateError, match="недоступно"):
         importer.confirm(token, 100, 201, "add")
     assert not server.writes
-    assert "Добавлено: 1" in importer.confirm(token, 100, 101, "add")[0]
-    assert "Добавлено: 1" in importer.confirm(token, 100, 101, "add")[0]
-    assert "Пропущено: 1" in importer.confirm(stage(importer, LESSON), 100, 101, "add")[0]
+    assert importer.confirm(token, 100, 101, "add")[0].added == 1
+    assert importer.confirm(token, 100, 101, "add")[0].added == 1
+    assert importer.confirm(stage(importer, LESSON), 100, 101, "add")[0].skipped == 1
     assert len(server.writes) == 1
     event = ical(server.events[server.writes[0]]).walk("VEVENT")[0]
     assert event.decoded("DTSTART") == datetime(2026, 12, 6, 20, 30, tzinfo=UTC)
@@ -181,14 +181,14 @@ def test_update_manual_event_preserves_uid_notes_and_alarms(app):
     server.etags[path] = '"manual"'
     new = replace(LESSON, start=time(10), end=time(12))
     result, retry = importer.confirm(stage(importer, LESSON, new), 100, 101, "update")
-    assert retry is None and "Добавлено: 1 · Обновлено: 1" in result
+    assert retry is None and result.added == result.updated == 1
     actual = ical(server.events[path]).walk("VEVENT")[0]
     assert str(actual["UID"]) == "manual-uid"
     assert str(actual["LOCATION"]) == "42"
     assert str(actual["DESCRIPTION"]) == "Важная заметка\nПреподаватель: Иванов"
     assert actual["CATEGORIES"].cats == ["Учёба"]
     assert "DURATION" not in actual and "DTEND" in actual and actual.walk("VALARM")
-    assert "Пропущено: 1" in importer.confirm(stage(importer, LESSON), 100, 101, "update")[0]
+    assert importer.confirm(stage(importer, LESSON), 100, 101, "update")[0].skipped == 1
     assert len(server.writes) == 2
 
 
@@ -199,11 +199,12 @@ def test_conflicts_no_automatic_writes(app):
         server.events[path] = make_ics(LESSON, ZONE, str(n), "other")
         server.etags[path] = '"v1"'
     report, _ = importer.confirm(stage(importer, LESSON), 100, 101, "add")
-    assert "несколько совпадающих" in report
+    assert report.conflicts == report.skipped == 1
+    assert "несколько совпадающих" in report.details[0].reason
     server.events.pop(PATH + "2.ics")
     server.race = True
     report, _ = importer.confirm(stage(importer, replace(LESSON, room="43")), 100, 101, "update")
-    assert "изменено после проверки" in report and not server.writes
+    assert "изменено после проверки" in report.details[0].reason and not server.writes
 
 
 def test_recurring_match_is_not_updated(app):
@@ -214,7 +215,7 @@ def test_recurring_match_is_not_updated(app):
     server.events[path] = cal.to_ical().decode()
     server.etags[path] = '"v1"'
     report, _ = importer.confirm(stage(importer, replace(LESSON, room="43")), 100, 101, "update")
-    assert "Повторяющееся событие" in report
+    assert "Повторяющееся событие" in report.details[0].reason
     assert not server.writes
 
 
@@ -225,7 +226,7 @@ def test_retry_after_uncertain_write_and_restart(app):
     )
     server.drop_after = 2
     report, retry = importer.confirm(token, 100, 101, "update")
-    assert "Добавлено: 1" in report and "Ошибки: 2" in report and retry == "update"
+    assert report.added == 1 and report.pending == 2 and retry == "update"
     assert len(server.writes) == 2
     with pytest.raises(StateError, match="Режим уже выбран"):
         importer.confirm(token, 100, 101, "add")
@@ -234,15 +235,15 @@ def test_retry_after_uncertain_write_and_restart(app):
     db.initialize()
     resumed = Importer(db, importer.calendar)
     report, retry = resumed.confirm(token, 100, 101, "update")
-    assert "Добавлено: 3" in report and retry is None
+    assert report.added == 3 and not report.pending and retry is None
     assert len(server.writes) == 3
 
 
 def test_expiry_and_cancel(app, monkeypatch):
     server, importer = app
     token = stage(importer, LESSON)
-    assert "отменён" in importer.confirm(token, 100, 101, "cancel")[0]
-    assert "отменён" in importer.confirm(token, 100, 101, "add")[0]
+    assert importer.confirm(token, 100, 101, "cancel")[0].cancelled
+    assert importer.confirm(token, 100, 101, "add")[0].cancelled
     token = stage(importer, LESSON)
     later = store.time.time() + store.TTL + 1
     monkeypatch.setattr(store.time, "time", lambda: later)

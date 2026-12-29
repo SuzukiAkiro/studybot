@@ -51,10 +51,10 @@ class Settings:
         if any(user >= 2**63 for user in users):
             raise ConfigError("Слишком большой числовой Telegram ID.")
         try:
-            zone = ZoneInfo(os.getenv("TIMEZONE", "Asia/Yekaterinburg"))
+            zone = ZoneInfo(os.getenv("TIMEZONE") or "Europe/Moscow")
         except (ValueError, ZoneInfoNotFoundError):
             raise ConfigError(
-                "TIMEZONE должен быть именем из базы IANA, например Asia/Yekaterinburg."
+                "TIMEZONE должен быть именем из базы IANA, например Europe/Moscow."
             ) from None
         value = os.getenv("DATABASE_URL", "").strip() or os.getenv(
             "SQLITE_PATH", "data/studybot.sqlite3"

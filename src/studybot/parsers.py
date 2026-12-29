@@ -27,13 +27,44 @@ ALIASES = {
     "group": ("группа", "номер группы", "учебная группа", "group"),
 }
 HEADERS = {alias: key for key, aliases in ALIASES.items() for alias in aliases}
-GENERIC = {"", "application/octet-stream", "application/zip"}
+# Telegram may use a generic MIME type or infer it from the sending client's OS.
+# Treat these as hints only: parse() checks the actual container or CSV headers.
+GENERIC = {
+    "",
+    "application/octet-stream",
+    "binary/octet-stream",
+    "application/force-download",
+    "application/download",
+    "application/x-download",
+    "text/plain",
+}
+EXCEL = {
+    "application/vnd.ms-excel",
+    "application/vnd.ms-office",
+    "application/excel",
+    "application/msexcel",
+    "application/x-excel",
+    "application/x-msexcel",
+    "application/xls",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/xlsx",
+}
 MIMES = {
-    ".csv": {"text/csv", "text/plain", "application/csv", "application/vnd.ms-excel"},
-    ".xlsx": {"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
-    ".xls": {"application/vnd.ms-excel", "application/x-ole-storage", "application/xls"},
+    ".csv": {
+        "text/csv",
+        "text/x-csv",
+        "application/csv",
+        "application/x-csv",
+        "text/comma-separated-values",
+        "text/tab-separated-values",
+        "application/vnd.ms-excel",
+    },
+    ".xlsx": EXCEL | {"application/zip", "application/x-zip-compressed"},
+    ".xls": EXCEL
+    | {"application/cdfv2", "application/x-cdf", "application/x-ole-storage", "application/x-cfb"},
 }
 OLE = bytes.fromhex("D0CF11E0A1B11AE1")
+ZIP = b"PK\x03\x04"
 
 
 class ParseError(ValueError):
@@ -43,9 +74,17 @@ class ParseError(ValueError):
 def check_file(extension: str, mime: str, size: int | None) -> None:
     if extension not in MIMES:
         raise ParseError("Формат пока не поддерживается. Пришлите .xlsx, .xls или .csv как файл.")
-    accepted = GENERIC if extension == ".xlsx" else GENERIC - {"application/zip"}
-    if mime.split(";", 1)[0].strip().lower() not in MIMES[extension] | accepted:
-        raise ParseError("MIME-тип не соответствует расширению файла.")
+    mime_type = mime.split(";", 1)[0].strip().lower()
+    if mime_type not in MIMES[extension] | GENERIC:
+        label = (
+            mime_type
+            if re.fullmatch(r"[a-z0-9.+_-]{1,24}/[a-z0-9.+_-]{1,100}", mime_type)
+            else "неизвестный"
+        )
+        raise ParseError(
+            f"MIME-тип ({label}) не соответствует расширению {extension}. "
+            "Откройте таблицу и сохраните её заново в нужном формате, не просто меняя имя файла."
+        )
     if size is not None and not 0 < size <= MAX_FILE:
         raise ParseError("Файл пуст или больше 5 МиБ.")
 
@@ -379,7 +418,7 @@ def parse(
     result = Schedule([], [])
     try:
         if extension == ".csv":
-            if data.startswith((OLE, b"PK\x03\x04", b"%PDF", b"\x89PNG")):
+            if data.startswith((OLE, ZIP, b"%PDF", b"\x89PNG")):
                 raise ParseError("Содержимое не соответствует текстовому CSV.")
             rows, error_line = csv_rows(data)
             seen = table(rows, "CSV", result, zone)
@@ -392,6 +431,10 @@ def parse(
                     )
                 )
         elif extension == ".xlsx":
+            if not data.startswith(ZIP):
+                raise ParseError(
+                    "Содержимое не соответствует формату .xlsx. Сохраните файл как книгу Excel .xlsx."
+                )
             seen = xlsx(data, result, zone)
         else:
             if not data.startswith(OLE):

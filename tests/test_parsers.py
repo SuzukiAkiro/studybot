@@ -145,3 +145,32 @@ def test_timezone_day_shift_and_dst():
 def test_file_validation(ext, mime, size):
     with pytest.raises(ParseError):
         check_file(ext, mime, size)
+
+
+@pytest.mark.parametrize(
+    "extension,mime",
+    [
+        (".xls", "application/CDFV2"),
+        (".xls", "application/vnd.ms-office"),
+        (".xls", "application/x-msexcel"),
+        (".xls", "text/plain"),
+        (".xlsx", "application/x-zip-compressed"),
+        (".xlsx", "application/vnd.ms-excel"),
+        (".csv", "text/x-csv; charset=windows-1251"),
+        (".csv", "text/tab-separated-values"),
+        (".csv", "binary/octet-stream"),
+    ],
+)
+def test_telegram_mime_aliases(extension, mime):
+    check_file(extension, mime, 100)
+
+
+def test_generic_mime_does_not_override_file_contents():
+    data = (EXAMPLES / "8-ки экз.xls").read_bytes()
+    check_file(".xls", "application/cdfv2", len(data))
+    assert len(parse(data, ".xls", ZONE, "2020/2021").lessons) == 3
+    check_file(".xlsx", "application/octet-stream", len(data))
+    with pytest.raises(ParseError, match=r"Содержимое не соответствует формату \.xlsx"):
+        parse(data, ".xlsx", ZONE)
+    with pytest.raises(ParseError, match=r"image/png.*\.xls"):
+        check_file(".xls", "image/png", 100)
